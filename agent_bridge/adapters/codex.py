@@ -8,19 +8,50 @@ import signal
 import subprocess
 import tempfile
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 from agent_bridge import envs
 from agent_bridge.adapters import AdapterRequest, AdapterResponse
 from agent_bridge.errors import BridgeError
 
-MACOS_CODEX_CANDIDATES: tuple[str, ...] = (
-    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-    "/opt/homebrew/bin/codex",
-    "/usr/local/bin/codex",
-    "~/.local/bin/codex",
-    "~/.npm-global/bin/codex",
-)
+CHATGPT_APP_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+NVM_VERSION_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")
+
+
+def _nvm_version_key(version_name: str) -> tuple[int, int, int, int, int, tuple[tuple[int, int, str], ...]]:
+    matched = NVM_VERSION_RE.match(version_name)
+    if not matched:
+        return (0, 0, 0, 0, 0, ())
+    pre = matched.group(4)
+    if pre is None:
+        return (1, int(matched.group(1)), int(matched.group(2)), int(matched.group(3)), 1, ())
+    pre_parts = tuple((0, int(seg), "") if seg.isdigit() else (1, 0, seg) for seg in pre.split("."))
+    return (1, int(matched.group(1)), int(matched.group(2)), int(matched.group(3)), 0, pre_parts)
+
+
+def _iter_codex_candidates() -> Iterator[Path]:
+    yield Path(CHATGPT_APP_CODEX)
+    nvm_bin = envs.nvm_bin_override()
+    if nvm_bin is not None:
+        yield nvm_bin / "codex"
+    nvm_versions_dir = envs.nvm_dir() / "versions" / "node"
+    if nvm_versions_dir.is_dir():
+        yield from sorted(
+            nvm_versions_dir.glob("*/bin/codex"),
+            key=lambda p: _nvm_version_key(p.parent.parent.name),
+            reverse=True,
+        )
+    home = Path.home()
+    yield from (
+        home / ".npm-global" / "bin" / "codex",
+        home / ".local" / "bin" / "codex",
+        home / ".cargo" / "bin" / "codex",
+        home / ".local" / "share" / "pnpm" / "codex",
+        Path("/opt/homebrew/bin/codex"),
+        Path("/usr/local/bin/codex"),
+    )
+
 
 DEFAULT_BEHAVIOR_MODELS: dict[str, str] = {
     "blind-plan": "gpt-6.2-astra",
@@ -117,7 +148,7 @@ def _extract_answer_from_jsonl(trace_path: Path) -> str:
 
 
 class CodexAdapter:
-    """macOS native adapter for OpenAI Codex CLI (`codex exec` / `codex exec resume`)."""
+    """POSIX (macOS and Linux) native adapter for OpenAI Codex CLI (`codex exec` / `codex exec resume`)."""
 
     name = "codex"
 
@@ -128,21 +159,25 @@ class CodexAdapter:
             found = shutil.which(expanded) or (expanded if os.access(expanded, os.X_OK) else None)
             if not found:
                 raise BridgeError(f"CODEX_BIN={override!r} is not executable", 1)
-            return found
+            return str(Path(found).absolute())
 
         in_path = shutil.which("codex")
         if in_path:
-            return in_path
+            return str(Path(in_path).absolute())
 
-        for candidate in MACOS_CODEX_CANDIDATES:
-            expanded = str(Path(candidate).expanduser())
-            if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
-                return expanded
+        for candidate in _iter_codex_candidates():
+            expanded = candidate.expanduser()
+            if expanded.is_file() and os.access(expanded, os.X_OK):
+                return str(expanded.absolute())
 
         raise BridgeError(
-            "Codex CLI binary not found. Install ChatGPT.app / Codex CLI or set CODEX_BIN to the executable path.",
+            "Codex CLI binary not found. Install Codex CLI (npm/nvm/brew/ChatGPT.app) or set CODEX_BIN to the executable path.",
             1,
         )
+
+    def _binary_and_env(self) -> tuple[str, dict[str, str]]:
+        binary = self.resolve_binary()
+        return binary, envs.sanitized_child_env(prepend_path_dir=Path(binary).absolute().parent)
 
     def default_model(self, behavior: str) -> str:
         if behavior not in DEFAULT_BEHAVIOR_MODELS:
@@ -150,10 +185,10 @@ class CodexAdapter:
         return DEFAULT_BEHAVIOR_MODELS[behavior]
 
     def check_health(self) -> tuple[bool, str]:
-        binary = self.resolve_binary()
+        binary, child_env = self._binary_and_env()
         proc = subprocess.run(
             [binary, "login", "status"],
-            env=envs.sanitized_child_env(),
+            env=child_env,
             capture_output=True,
             text=True,
             timeout=15,
@@ -162,14 +197,18 @@ class CodexAdapter:
         return proc.returncode == 0, f"{binary} ({detail})"
 
     def invoke(self, req: AdapterRequest) -> AdapterResponse:
-        binary = self.resolve_binary()
+        binary, child_env = self._binary_and_env()
         model = req.model or self.default_model(req.behavior)
         sandbox = "workspace-write" if req.access == "write" else "read-only"
 
         fd, out_name = tempfile.mkstemp(prefix="bridge-codex-out-", suffix=".md")
         os.close(fd)
         out_path = Path(out_name)
+        ephemeral_scratch_dir: Path | None = None
         scratch_dir: Path | None = None
+        if req.access == "write" and not req.ephemeral:
+            scratch_dir = envs.workspace_scratch_dir(req.cwd)
+            scratch_dir.mkdir(parents=True, exist_ok=True)
 
         cmd: list[str] = [binary, "exec"]
         if req.resume_session:
@@ -177,7 +216,9 @@ class CodexAdapter:
         else:
             cmd += ["-s", sandbox]
             if req.access == "write":
-                scratch_dir = Path(tempfile.mkdtemp(prefix="bridge-scratch-"))
+                if scratch_dir is None:
+                    ephemeral_scratch_dir = Path(tempfile.mkdtemp(prefix="bridge-scratch-"))
+                    scratch_dir = ephemeral_scratch_dir
                 cmd += ["--add-dir", str(scratch_dir)]
 
         cmd += [
@@ -209,7 +250,7 @@ class CodexAdapter:
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(req.cwd),
-                    env=envs.sanitized_child_env(),
+                    env=child_env,
                     stdin=subprocess.PIPE,
                     stdout=trace_f,
                     stderr=err_f,
@@ -259,8 +300,8 @@ class CodexAdapter:
                 answer = _extract_answer_from_jsonl(req.trace_path)
         finally:
             out_path.unlink(missing_ok=True)
-            if scratch_dir is not None:
-                shutil.rmtree(scratch_dir, ignore_errors=True)
+            if ephemeral_scratch_dir is not None:
+                shutil.rmtree(ephemeral_scratch_dir, ignore_errors=True)
 
         if not answer:
             raise BridgeError(f"Codex returned empty response (see trace: {req.trace_path})", 2)

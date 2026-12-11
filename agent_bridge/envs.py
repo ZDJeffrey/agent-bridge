@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 from pathlib import Path
@@ -51,6 +52,34 @@ def codex_bin_override() -> str | None:
     return val or None
 
 
+def nvm_bin_override() -> Path | None:
+    val = os.environ.get("NVM_BIN", "").strip()
+    if not val:
+        return None
+    try:
+        return Path(val).expanduser()
+    except RuntimeError:
+        return None
+
+
+def nvm_dir() -> Path:
+    val = os.environ.get("NVM_DIR", "").strip()
+    if not val:
+        return Path.home() / ".nvm"
+    try:
+        return Path(val).expanduser()
+    except RuntimeError:
+        return Path(os.devnull) / "invalid-nvm-dir"
+
+
+def workspace_scratch_dir(cwd: Path) -> Path:
+    """Return a deterministic persistent scratch directory for a workspace."""
+    resolved = cwd.resolve()
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:12]
+    name = resolved.name or "workspace"
+    return log_dir() / "scratch" / f"{name}-{digest}"
+
+
 def max_concurrency() -> int:
     raw = os.environ.get("AGENT_BRIDGE_MAX_CONCURRENCY", "3").strip()
     try:
@@ -84,10 +113,16 @@ def default_timeout_seconds() -> float:
     return value
 
 
-def sanitized_child_env() -> dict[str, str]:
+def sanitized_child_env(prepend_path_dir: Path | None = None) -> dict[str, str]:
     """Return child process environment stripped of host session markers and tagged with active fuse."""
     env = dict(os.environ)
     for key in HOST_SESSION_VARS:
         env.pop(key, None)
     env[BRIDGE_ACTIVE_VAR] = "1"
+    if prepend_path_dir is not None:
+        head = str(prepend_path_dir)
+        if os.pathsep not in head:
+            existing = env.get("PATH") or os.defpath
+            parts = [p for p in existing.split(os.pathsep) if p and p != head]
+            env["PATH"] = os.pathsep.join([head, *parts])
     return env

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import stat
 import subprocess
@@ -10,6 +11,8 @@ from pathlib import Path
 import pytest
 
 from agent_bridge import cli, envs, protocol, state, worktree
+from agent_bridge.adapters import codex as codex_mod
+from agent_bridge.adapters.codex import CodexAdapter
 from agent_bridge.behaviors import get_behavior, resolve_effort
 from agent_bridge.errors import BridgeError
 
@@ -203,6 +206,8 @@ def test_dirty_workspace_guard_worktree_isolation_and_b5_hint(
     assert outcome.created_branch.startswith("bridge/arena-")
     assert outcome.model == "gpt-6.2-sol"
     assert outcome.changed_lines >= 135
+    scratch_dir = envs.workspace_scratch_dir(outcome.cwd)
+    assert scratch_dir.is_dir()
     receipt = protocol.format_receipt(outcome)
     assert "B5 DIFF SANITIZE & VERIFY" in receipt
 
@@ -211,6 +216,7 @@ def test_dirty_workspace_guard_worktree_isolation_and_b5_hint(
         worktree.remove_isolated_worktree(outcome.cwd, force=False)
     worktree.remove_isolated_worktree(outcome.cwd, force=True)
     assert not outcome.cwd.exists()
+    assert not scratch_dir.exists()
 
 
 def test_review_round_cap_read_only_violation_and_approval_parsing(
@@ -431,7 +437,9 @@ def test_nonzero_codex_exit_fails_even_with_jsonl_message_and_scratch_isolated(
         force_cooldown=True,
     )
     assert "--add-dir" in out.answer
-    assert "bridge-scratch-" in out.answer
+    scratch_dir = envs.workspace_scratch_dir(repo)
+    assert str(scratch_dir) in out.answer
+    assert scratch_dir.is_dir()
 
 
 def test_subdirectory_snapshot_branch_switch_and_worktree_safety(isolated_env: tuple[Path, Path]) -> None:
@@ -519,3 +527,70 @@ def test_default_worktree_root_and_prestart_worktree_cleanup(
             new_worktree_slug="cleanup-me",
         )
     assert not list(wt_dir.glob("*cleanup-me*"))
+
+
+def test_codex_resolve_binary_nvm_fallback_and_node_path_prepend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_path = tmp_path / "empty_path"
+    empty_path.mkdir()
+    nvm_root = tmp_path / "nvm"
+
+    for ver in ("v9.10.0", "v10.2.0", "v22.0.0-rc.2"):
+        ver_bin = nvm_root / "versions" / "node" / ver / "bin"
+        ver_bin.mkdir(parents=True)
+        ver_codex = ver_bin / "codex"
+        ver_codex.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        ver_codex.chmod(ver_codex.stat().st_mode | stat.S_IEXEC)
+
+    rc10_dir = nvm_root / "versions" / "node" / "v22.0.0-rc.10"
+    rc10_bin = rc10_dir / "bin"
+    rc10_bin.mkdir(parents=True)
+    target_js = rc10_dir / "lib" / "node_modules" / "codex" / "bin" / "codex.js"
+    target_js.parent.mkdir(parents=True)
+    target_js.write_text(
+        '#!/usr/bin/env fake_node_rt\nif [ "$1" = "login" ] && [ "$2" = "status" ]; then\n  echo "Logged in using ChatGPT"\n  exit 0\nfi\nexit 1\n',
+        encoding="utf-8",
+    )
+    target_js.chmod(target_js.stat().st_mode | stat.S_IEXEC)
+
+    fake_rt = rc10_bin / "fake_node_rt"
+    fake_rt.write_text('#!/bin/sh\nexec /bin/sh "$@"\n', encoding="utf-8")
+    fake_rt.chmod(fake_rt.stat().st_mode | stat.S_IEXEC)
+
+    rc10_codex = rc10_bin / "codex"
+    rc10_codex.symlink_to("../lib/node_modules/codex/bin/codex.js")
+
+    monkeypatch.setattr(codex_mod, "CHATGPT_APP_CODEX", str(tmp_path / "no-chatgpt-app"))
+    monkeypatch.setenv("CODEX_BIN", "")
+    monkeypatch.delenv("NVM_BIN", raising=False)
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.setenv("NVM_DIR", str(nvm_root))
+
+    assert codex_mod._nvm_version_key("v22.0.0") > codex_mod._nvm_version_key("v22.0.0-rc.10")
+    assert codex_mod._nvm_version_key("v22.0.0-rc.10") > codex_mod._nvm_version_key("v22.0.0-rc.2")
+    assert codex_mod._nvm_version_key("v10.2.0") > codex_mod._nvm_version_key("v9.10.0")
+
+    adapter = CodexAdapter()
+    resolved = adapter.resolve_binary()
+    assert resolved == str(rc10_codex.absolute())
+
+    healthy, detail = adapter.check_health()
+    assert healthy is True
+    assert "Logged in using ChatGPT" in detail
+
+    # PATH unset falls back to os.defpath, and prepend dir containing pathsep is skipped
+    monkeypatch.delenv("PATH", raising=False)
+    fallback_env = envs.sanitized_child_env(prepend_path_dir=rc10_bin)
+    assert fallback_env["PATH"].startswith(f"{rc10_bin}{os.pathsep}")
+    assert os.defpath in fallback_env["PATH"]
+    colon_dir = Path(f"/tmp/bad{os.pathsep}dir")
+    skipped_env = envs.sanitized_child_env(prepend_path_dir=colon_dir)
+    assert "PATH" not in skipped_env
+
+    # Invalid ~missing_user in NVM_BIN / NVM_DIR must not crash
+    monkeypatch.setenv("NVM_BIN", "~missing_codex_user/bin")
+    monkeypatch.setenv("NVM_DIR", "~missing_codex_user/.nvm")
+    assert envs.nvm_bin_override() is None
+    assert envs.nvm_dir() != Path.home() / ".nvm"

@@ -59,4 +59,4 @@ PYTHONPATH="<SKILL_DIR>" python3 -m agent_bridge.cli resume \
 PYTHONPATH="<SKILL_DIR>" python3 -m agent_bridge.cli worktree-remove --worktree ~/.cache/agent-bridge/worktrees/<wt-dir>
 ```
 
-**宿主沙箱注意事项**：macOS 禁止 `sandbox-exec` 嵌套；在 `Antigravity.app` 中需放行本桥接命令与原厂 `codex` 二进制免受外层终端沙箱包裹，由内层 `codex exec -s read-only | workspace-write` 执行内核沙箱隔离。
+**宿主沙箱注意事项**：macOS 禁止 `sandbox-exec` 嵌套；在 `Antigravity.app` 中需放行本桥接命令与原厂 `codex` 二进制免受外层终端沙箱包裹，由内层 `codex exec -s read-only | workspace-write` 执行内核沙箱隔离。Linux 无 Landlock 内核模块时依托 Codex 原生 `bwrap` + `seccomp` 执行 `-s read-only | workspace-write` 隔离。

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -106,6 +107,8 @@ def remove_isolated_worktree(wt_path: Path, *, force: bool = False) -> None:
             capture_output=True,
             text=True,
         )
+
+    shutil.rmtree(envs.workspace_scratch_dir(target), ignore_errors=True)
 
 
 def ensure_clean_write_target(cwd: Path, *, allow_dirty: bool) -> None:
