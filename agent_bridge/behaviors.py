@@ -168,6 +168,11 @@ def resolve_effort(
     if explicit_effort:
         if explicit_effort not in EFFORT_LADDER:
             raise BridgeError(f"Invalid effort {explicit_effort!r}; valid tiers: {', '.join(EFFORT_LADDER)}", 1)
+        if not spec.allow_escalation and explicit_effort != spec.baseline_effort:
+            raise BridgeError(
+                f"Behavior {spec.name!r} ({spec.code}) locks effort to {spec.baseline_effort!r} and rejects {explicit_effort!r}; choose B2/B3/B4 instead",
+                1,
+            )
         chosen: EffortTier = explicit_effort  # type: ignore[assignment]
     elif escalate:
         if not spec.allow_escalation:

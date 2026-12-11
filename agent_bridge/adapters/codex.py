@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
 from agent_bridge import envs
@@ -33,23 +34,39 @@ AUTH_FAILURE_RE = re.compile(r"login|sign.?in|authenticat|unauthori[sz]ed|not lo
 STDERR_SESSION_RE = re.compile(r"^session id:\s*(\S+)", re.M | re.I)
 
 
+def _pgid_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
-        proc.terminate()
-    try:
-        proc.wait(timeout=3)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        proc.kill()
-    proc.wait(timeout=2)
+    pgid = proc.pid
+    if proc.poll() is None or _pgid_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            if proc.poll() is None:
+                proc.terminate()
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.poll() is None or _pgid_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            if proc.poll() is None:
+                proc.kill()
+        if proc.poll() is None:
+            proc.wait(timeout=2)
 
 
 def _extract_session_id(trace_path: Path, stderr_path: Path) -> str:
@@ -152,6 +169,7 @@ class CodexAdapter:
         fd, out_name = tempfile.mkstemp(prefix="bridge-codex-out-", suffix=".md")
         os.close(fd)
         out_path = Path(out_name)
+        scratch_dir: Path | None = None
 
         cmd: list[str] = [binary, "exec"]
         if req.resume_session:
@@ -159,7 +177,8 @@ class CodexAdapter:
         else:
             cmd += ["-s", sandbox]
             if req.access == "write":
-                cmd += ["--add-dir", tempfile.gettempdir()]
+                scratch_dir = Path(tempfile.mkdtemp(prefix="bridge-scratch-"))
+                cmd += ["--add-dir", str(scratch_dir)]
 
         cmd += [
             "--skip-git-repo-check",
@@ -198,6 +217,17 @@ class CodexAdapter:
                     encoding="utf-8",
                     start_new_session=True,
                 )
+                is_main = threading.current_thread() is threading.main_thread()
+                prev_sigterm = None
+                prev_sigint = None
+                if is_main:
+
+                    def _handle_signal(_signum: int, _frame: object) -> None:
+                        _terminate_process_group(proc)
+                        raise BridgeError("Interrupted by signal", 143)
+
+                    prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+                    prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
                 try:
                     proc.communicate(req.prompt, timeout=req.timeout_seconds)
                 except subprocess.TimeoutExpired as exc:
@@ -209,20 +239,28 @@ class CodexAdapter:
                 except BaseException:
                     _terminate_process_group(proc)
                     raise
+                finally:
+                    if is_main:
+                        if prev_sigterm is not None:
+                            signal.signal(signal.SIGTERM, prev_sigterm)
+                        if prev_sigint is not None:
+                            signal.signal(signal.SIGINT, prev_sigint)
+
+            if proc.returncode != 0:
+                err_tail = req.stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-500:]
+                trace_tail = req.trace_path.read_text(encoding="utf-8", errors="replace").strip()[-500:]
+                diag = err_tail or trace_tail or "empty output"
+                if AUTH_FAILURE_RE.search(diag):
+                    raise BridgeError(f"Codex authentication required (run `codex login` in terminal): {diag}", 2)
+                raise BridgeError(f"Codex exited with code {proc.returncode}: {diag}", 2)
 
             answer = out_path.read_text(encoding="utf-8", errors="replace").strip() if out_path.is_file() else ""
             if not answer:
                 answer = _extract_answer_from_jsonl(req.trace_path)
         finally:
             out_path.unlink(missing_ok=True)
-
-        if proc.returncode != 0 and not answer:
-            err_tail = req.stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-500:]
-            trace_tail = req.trace_path.read_text(encoding="utf-8", errors="replace").strip()[-500:]
-            diag = err_tail or trace_tail or "empty output"
-            if AUTH_FAILURE_RE.search(diag):
-                raise BridgeError(f"Codex authentication required (run `codex login` in terminal): {diag}", 2)
-            raise BridgeError(f"Codex exited with code {proc.returncode}: {diag}", 2)
+            if scratch_dir is not None:
+                shutil.rmtree(scratch_dir, ignore_errors=True)
 
         if not answer:
             raise BridgeError(f"Codex returned empty response (see trace: {req.trace_path})", 2)

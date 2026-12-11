@@ -43,7 +43,7 @@ def worktree_root() -> Path:
     override = os.environ.get("AGENT_BRIDGE_WORKTREE_DIR")
     if override:
         return Path(override).expanduser().resolve()
-    return Path(tempfile.gettempdir()) / "agent-bridge-wt"
+    return Path.home() / ".cache" / "agent-bridge" / "worktrees"
 
 
 def codex_bin_override() -> str | None:

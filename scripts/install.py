@@ -14,6 +14,8 @@ SKILL_NAME = "agent-bridge"
 def install_target(base_skills_dir: Path, *, copy_mode: bool = False) -> Path:
     base_skills_dir.mkdir(parents=True, exist_ok=True)
     dest = base_skills_dir / SKILL_NAME
+    if dest.exists() and not dest.is_symlink() and REPO_ROOT.resolve().is_relative_to(dest.resolve()):
+        raise SystemExit("Refusing to overwrite REPO_ROOT or its ancestor directory")
     if dest.is_symlink() or dest.is_file():
         dest.unlink()
     elif dest.is_dir():

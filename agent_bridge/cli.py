@@ -47,7 +47,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         force_cooldown=args.force_cooldown,
     )
     print(protocol.format_receipt(outcome))
-    return 3 if outcome.violations else 0
+    return _outcome_exit_code(outcome)
+
+
+def _outcome_exit_code(outcome: protocol.RunOutcome) -> int:
+    if outcome.violations:
+        return 3
+    if not outcome.needs_approval and protocol.extract_reported_status(outcome.answer) in ("FAILED", "PARTIAL"):
+        return 2
+    return 0
 
 
 def _cmd_resume(args: argparse.Namespace) -> int:
@@ -69,12 +77,13 @@ def _cmd_resume(args: argparse.Namespace) -> int:
         explicit_effort=args.effort,
         escalate=args.escalate,
         user_approved_max=args.user_approved_max,
+        access_override=args.access,
         timeout_seconds=args.timeout,
         force_cooldown=args.force_cooldown,
         resume_session_id=session_id,
     )
     print(protocol.format_receipt(outcome))
-    return 3 if outcome.violations else 0
+    return _outcome_exit_code(outcome)
 
 
 def _cmd_status(_args: argparse.Namespace) -> int:
@@ -157,6 +166,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--behavior", choices=list(BEHAVIORS), help="Behavior override if session was not locally tracked"
     )
     res_p.add_argument("--cwd", help="Workspace path if session was not locally tracked")
+    res_p.add_argument(
+        "--access", choices=["read", "write"], help="Access mode override if session was not locally tracked"
+    )
     res_p.add_argument("--task-file", help="Follow-up instructions file")
     res_p.add_argument("--task", help="Inline follow-up instructions")
     res_p.add_argument("--model", help="Optional model override")

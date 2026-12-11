@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +19,7 @@ SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 class WorkspaceSnapshot:
     head: str
     status_entries: dict[str, tuple[str, tuple[int, int] | None]]
+    branch: str = ""
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,13 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def workspace_lock_root(cwd: Path) -> Path:
+    proc = _git(cwd, "rev-parse", "--show-toplevel")
+    if proc.returncode == 0 and proc.stdout.strip():
+        return Path(proc.stdout.strip()).resolve()
+    return cwd.resolve()
+
+
 def repo_root(cwd: Path) -> Path:
     proc = _git(cwd, "rev-parse", "--show-toplevel")
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -46,7 +57,7 @@ def create_isolated_worktree(repo_dir: Path, slug: str, base_ref: str = "HEAD") 
     """Create a clean isolated git worktree and dedicated branch under the system temp worktree root."""
     root = repo_root(repo_dir)
     clean_slug = SLUG_RE.sub("-", slug.strip()).strip("-") or "task"
-    stamp = f"{int(time.time()) % 100000:05d}"
+    stamp = f"{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     branch = f"bridge/{clean_slug}-{stamp}"
     wt_base = envs.worktree_root()
     wt_base.mkdir(parents=True, exist_ok=True)
@@ -89,9 +100,9 @@ def remove_isolated_worktree(wt_path: Path, *, force: bool = False) -> None:
     if rm_proc.returncode != 0:
         raise BridgeError(f"Failed to remove worktree {target}: {rm_proc.stderr.strip()}", 1)
 
-    if branch.startswith("bridge/") and force:
+    if branch.startswith("bridge/"):
         subprocess.run(
-            ["git", f"--git-dir={main_git_dir}", "branch", "-D", branch],
+            ["git", f"--git-dir={main_git_dir}", "branch", "-d", branch],
             capture_output=True,
             text=True,
         )
@@ -111,47 +122,52 @@ def ensure_clean_write_target(cwd: Path, *, allow_dirty: bool) -> None:
 
 
 def take_snapshot(cwd: Path) -> WorkspaceSnapshot:
-    def file_stat(rel: str) -> tuple[int, int] | None:
+    def file_stat(base: Path, rel: str) -> tuple[int, int] | None:
         try:
-            st = (cwd / rel).stat()
+            st = (base / rel).stat()
             return st.st_size, st.st_mtime_ns
         except OSError:
             return None
 
-    status = _git(cwd, "status", "--porcelain", "-uall", "-z")
-    if status.returncode == 0:
-        head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
-        entries: dict[str, tuple[str, tuple[int, int] | None]] = {}
-        parts = status.stdout.split("\0")
-        idx = 0
-        while idx < len(parts):
-            item = parts[idx]
-            idx += 1
-            if len(item) <= 3:
-                continue
-            code, rel = item[:2], item[3:]
-            entries[rel] = (code, file_stat(rel))
-            if ("R" in code or "C" in code) and idx < len(parts):
-                old_rel = parts[idx]
+    top_proc = _git(cwd, "rev-parse", "--show-toplevel")
+    if top_proc.returncode == 0 and top_proc.stdout.strip():
+        top = Path(top_proc.stdout.strip()).resolve()
+        status = _git(top, "status", "--porcelain", "-uall", "-z")
+        if status.returncode == 0:
+            head = _git(top, "rev-parse", "HEAD").stdout.strip()
+            branch = _git(top, "symbolic-ref", "-q", "HEAD").stdout.strip()
+            entries: dict[str, tuple[str, tuple[int, int] | None]] = {}
+            parts = status.stdout.split("\0")
+            idx = 0
+            while idx < len(parts):
+                item = parts[idx]
                 idx += 1
-                if old_rel:
-                    entries[old_rel] = (code + "<-", file_stat(old_rel))
-        return WorkspaceSnapshot(head=head, status_entries=entries)
+                if len(item) <= 3:
+                    continue
+                code, rel = item[:2], item[3:]
+                entries[rel] = (code, file_stat(top, rel))
+                if ("R" in code or "C" in code) and idx < len(parts):
+                    old_rel = parts[idx]
+                    idx += 1
+                    if old_rel:
+                        entries[old_rel] = (code + "<-", file_stat(top, old_rel))
+            return WorkspaceSnapshot(head=head, branch=branch, status_entries=entries)
 
     fallback: dict[str, tuple[str, tuple[int, int] | None]] = {}
     for path in cwd.rglob("*"):
         if ".git" in path.parts or not path.is_file():
             continue
         rel = str(path.relative_to(cwd))
-        fallback[rel] = ("", file_stat(rel))
-    return WorkspaceSnapshot(head="", status_entries=fallback)
+        fallback[rel] = ("", file_stat(cwd, rel))
+    return WorkspaceSnapshot(head="", branch="", status_entries=fallback)
 
 
 def snapshot_violations(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> list[str]:
     issues: list[str] = []
-    if before.head != after.head:
+    if before.head != after.head or before.branch != after.branch:
         issues.append(
-            f"HEAD changed from {before.head[:8]} to {after.head[:8]} (unexpected git commit or branch switch)"
+            f"HEAD or branch changed ({before.head[:8]}@{before.branch or 'detached'} -> "
+            f"{after.head[:8]}@{after.branch or 'detached'}; unexpected git commit or branch switch)"
         )
     touched = sorted(
         key
@@ -168,6 +184,8 @@ def collect_review_diff(cwd: Path, diff_base: str | None = None, max_bytes: int 
     spec = ["diff", "HEAD"] if not diff_base or diff_base == "HEAD" else ["diff", f"{diff_base}...HEAD"]
     proc = _git(cwd, *spec)
     if proc.returncode != 0:
+        if diff_base:
+            raise BridgeError(f"Failed to compute diff against {diff_base!r}: {proc.stderr.strip()}", 1)
         return ""
     chunks = [proc.stdout.rstrip()] if proc.stdout.strip() else []
     if not diff_base or diff_base == "HEAD":
@@ -183,9 +201,18 @@ def collect_review_diff(cwd: Path, diff_base: str | None = None, max_bytes: int 
     encoded = combined.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
         return f"\n\nAttached Workspace Diff (`git {' '.join(spec)}`):\n```diff\n{combined}\n```"
-    diff_file = envs.log_dir() / f"review-diff-{int(time.time() * 1000)}.patch"
-    diff_file.parent.mkdir(parents=True, exist_ok=True)
-    diff_file.write_text(combined, encoding="utf-8")
+    log_base = envs.log_dir()
+    log_base.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        prefix="review-diff-",
+        suffix=".patch",
+        dir=log_base,
+        delete=False,
+    ) as handle:
+        handle.write(combined)
+        diff_file = Path(handle.name)
     return f"\n\nAttached Workspace Diff is large ({len(encoded)} bytes); read directly from: {diff_file}"
 
 

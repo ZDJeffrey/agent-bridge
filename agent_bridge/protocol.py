@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,9 +21,10 @@ from agent_bridge.logger import init_logger
 logger = init_logger(__name__)
 
 NEEDS_APPROVAL_RE = re.compile(
-    r"\[NEEDS_APPROVAL\]\s*:?\s*(.+?)(?=\n\[[A-Z_]+\]|\Z)",
-    re.S | re.I,
+    r"^[ \t]*\[NEEDS_APPROVAL\][ \t]*:?[ \t]*(.+?)(?=^[ \t]*\[[A-Z_]+\]|\Z)",
+    re.S | re.I | re.M,
 )
+STATUS_RE = re.compile(r"^[ \t]*\[STATUS\][ \t]*:?(?:[ \t]+|[ \t]*\r?\n[ \t]*)([A-Z_]+)", re.M | re.I)
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,11 @@ def extract_approval_request(answer: str) -> str:
     if not body or first_token.upper() in ("NONE", "N/A", "无", "NO"):
         return ""
     return body
+
+
+def extract_reported_status(answer: str) -> str:
+    matched = STATUS_RE.search(answer)
+    return matched.group(1).upper() if matched else ""
 
 
 def compose_task_prompt(
@@ -107,15 +115,33 @@ def execute_task(
     round_no = 1
     created_branch = ""
     target_cwd = cwd.expanduser().resolve()
+    tracked_access: str | None = None
 
     if resume_session_id:
         record = state.get_session(to_platform, resume_session_id)
         if record is not None:
-            behavior_name = behavior_name or record.behavior
+            if behavior_name and behavior_name != record.behavior:
+                raise BridgeError(
+                    f"Session {to_platform}:{resume_session_id} is tracked with behavior {record.behavior!r}; cannot override to {behavior_name!r}",
+                    1,
+                )
+            if access_override and record.access and access_override != record.access:
+                raise BridgeError(
+                    f"Session {to_platform}:{resume_session_id} is tracked with access {record.access!r}; cannot widen or change to {access_override!r}",
+                    1,
+                )
+            behavior_name = record.behavior
             target_cwd = Path(record.cwd).resolve()
             model = model or record.model
             if not explicit_effort and not escalate and record.effort:
                 explicit_effort = record.effort
+            if record.access:
+                if record.access not in ("read", "write"):
+                    raise BridgeError(
+                        f"Corrupt tracked access {record.access!r} for session {to_platform}:{resume_session_id}",
+                        1,
+                    )
+                tracked_access = record.access
             round_no = record.rounds + 1
         elif not behavior_name:
             raise BridgeError(
@@ -134,8 +160,10 @@ def execute_task(
             1,
         )
 
-    access = spec.access
-    if access_override in ("read", "write"):
+    access = tracked_access if tracked_access is not None else spec.access
+    if access_override is not None:
+        if access_override not in ("read", "write"):
+            raise BridgeError(f"Invalid access {access_override!r}; expected 'read' or 'write'", 1)
         access = access_override  # type: ignore[assignment]
 
     effort = resolve_effort(
@@ -148,35 +176,57 @@ def execute_task(
     use_ephemeral = spec.default_ephemeral if ephemeral is None else ephemeral
     if resume_session_id:
         use_ephemeral = False
+    if new_worktree_slug and resume_session_id:
+        raise BridgeError("Cannot combine --new-worktree with --resume", 1)
 
-    if new_worktree_slug:
-        if resume_session_id:
-            raise BridgeError("Cannot combine --new-worktree with --resume", 1)
-        target_cwd, created_branch = worktree.create_isolated_worktree(target_cwd, new_worktree_slug)
-        logger.info("Created isolated git worktree %s (branch %s)", target_cwd, created_branch)
-    elif access == "write" and not resume_session_id:
-        worktree.ensure_clean_write_target(target_cwd, allow_dirty=allow_dirty)
-
-    before_snap = worktree.take_snapshot(target_cwd)
-    diff_attachment = ""
-    if spec.attach_diff and not no_diff and not resume_session_id:
-        diff_attachment = worktree.collect_review_diff(target_cwd, diff_base)
-
-    prompt = compose_task_prompt(
-        spec,
-        target_cwd,
-        task_text,
-        is_resume=bool(resume_session_id),
-        diff_attachment=diff_attachment,
-    )
-
-    run_stamp = f"{to_platform}-{spec.name}-{int(time.time() * 1000)}"
+    run_stamp = f"{to_platform}-{spec.name}-{int(time.time() * 1000)}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     logs_base = envs.log_dir()
     trace_path = logs_base / f"{run_stamp}.jsonl"
     stderr_path = logs_base / f"{run_stamp}.stderr.log"
     timeout = timeout_seconds if timeout_seconds is not None else envs.default_timeout_seconds()
+    lock_root = worktree.workspace_lock_root(target_cwd)
 
-    slot_id = state.acquire_slot(to_platform, spec.name, target_cwd, force_cooldown=force_cooldown)
+    slot_id, round_no = state.acquire_slot(
+        to_platform,
+        spec.name,
+        lock_root,
+        access=access,
+        timeout_seconds=timeout,
+        resume_session_id=resume_session_id,
+        max_rounds=spec.max_rounds,
+        force_cooldown=force_cooldown,
+        check_cwd_conflict=not bool(new_worktree_slug),
+        pending_worktree=bool(new_worktree_slug),
+    )
+
+    created_worktree: Path | None = None
+    try:
+        if new_worktree_slug:
+            target_cwd, created_branch = worktree.create_isolated_worktree(target_cwd, new_worktree_slug)
+            created_worktree = target_cwd
+            state.update_slot_cwd(slot_id, worktree.workspace_lock_root(target_cwd))
+            logger.info("Created isolated git worktree %s (branch %s)", target_cwd, created_branch)
+        elif access == "write" and not resume_session_id:
+            worktree.ensure_clean_write_target(target_cwd, allow_dirty=allow_dirty)
+
+        before_snap = worktree.take_snapshot(target_cwd)
+        diff_attachment = ""
+        if spec.attach_diff and not no_diff and not resume_session_id:
+            diff_attachment = worktree.collect_review_diff(target_cwd, diff_base)
+
+        prompt = compose_task_prompt(
+            spec,
+            target_cwd,
+            task_text,
+            is_resume=bool(resume_session_id),
+            diff_attachment=diff_attachment,
+        )
+    except BaseException as exc:
+        state.release_slot_failure(slot_id, adapter=to_platform, reason=str(exc), record_cooldown=False)
+        if created_worktree is not None and created_worktree.is_dir():
+            worktree.remove_isolated_worktree(created_worktree, force=True)
+        raise
+
     started = time.time()
     logger.info(
         "Dispatching %s (%s) -> model=%s effort=%s access=%s cwd=%s trace=%s",
@@ -194,7 +244,7 @@ def execute_task(
                 cwd=target_cwd,
                 prompt=prompt,
                 behavior=spec.name,
-                access=access,
+                access=access,  # type: ignore[arg-type]
                 model=resolved_model,
                 effort=effort,
                 ephemeral=use_ephemeral,
@@ -204,35 +254,45 @@ def execute_task(
                 stderr_path=stderr_path,
             )
         )
-    except BridgeError as exc:
-        state.release_slot_failure(slot_id, adapter=to_platform, reason=str(exc), record_cooldown=(exc.exit_code == 2))
-        raise
     except BaseException as exc:
-        state.release_slot_failure(slot_id, adapter=to_platform, reason=str(exc), record_cooldown=True)
+        is_bridge_err = isinstance(exc, BridgeError)
+        record_cooldown = (exc.exit_code == 2) if is_bridge_err else True
+        prestart_or_config = (is_bridge_err and exc.exit_code == 1) or not trace_path.exists()
+        state.release_slot_failure(slot_id, adapter=to_platform, reason=str(exc), record_cooldown=record_cooldown)
+        if created_worktree is not None and created_worktree.is_dir() and prestart_or_config:
+            worktree.remove_isolated_worktree(created_worktree, force=True)
         raise
 
     elapsed = time.time() - started
+    try:
+        after_snap = worktree.take_snapshot(target_cwd)
+        diff_info = worktree.summarize_diff(target_cwd) if access == "write" else worktree.DiffSummary(0, 0, "")
+    except BaseException as exc:
+        state.release_slot_failure(slot_id, adapter=to_platform, reason=str(exc), record_cooldown=False)
+        raise
+
     state.release_slot_success(
         slot_id,
         adapter=to_platform,
         session_id=resp.session_id,
         behavior=spec.name,
+        access=access,
         cwd=target_cwd,
         model=resp.model_used,
         effort=resp.effort_used,
         round_no=round_no,
     )
 
-    after_snap = worktree.take_snapshot(target_cwd)
     violations: list[str] = []
     if access == "read":
         violations = worktree.snapshot_violations(before_snap, after_snap)
-    elif before_snap.head and after_snap.head != before_snap.head:
+    elif (before_snap.head and after_snap.head != before_snap.head) or (before_snap.branch != after_snap.branch):
         violations.append(
-            f"Write task unexpectedly created a git commit or switched branch ({before_snap.head[:8]} -> {after_snap.head[:8]})"
+            f"Write task unexpectedly created a git commit or switched branch "
+            f"({before_snap.head[:8]}@{before_snap.branch or 'detached'} -> "
+            f"{after_snap.head[:8]}@{after_snap.branch or 'detached'})"
         )
 
-    diff_info = worktree.summarize_diff(target_cwd) if access == "write" else worktree.DiffSummary(0, 0, "")
     needs_approval = extract_approval_request(resp.answer)
 
     return RunOutcome(
@@ -258,7 +318,17 @@ def execute_task(
 
 def format_receipt(outcome: RunOutcome) -> str:
     """Format a compact, cognitive-firewalled receipt for the host coordinator stdout."""
-    status_tag = "NEEDS_APPROVAL" if outcome.needs_approval else ("GUARDRAIL_WARNING" if outcome.violations else "OK")
+    reported_status = extract_reported_status(outcome.answer)
+    if outcome.needs_approval:
+        status_tag = "NEEDS_APPROVAL"
+    elif outcome.violations:
+        status_tag = "GUARDRAIL_WARNING"
+    elif reported_status == "FAILED":
+        status_tag = "MODEL_FAILED"
+    elif reported_status == "PARTIAL":
+        status_tag = "PARTIAL"
+    else:
+        status_tag = "OK"
     lines = [
         f"=== AGENT-BRIDGE RECEIPT [{status_tag}] ===",
         f"Target: {outcome.adapter} | Model: {outcome.model} | Effort: {outcome.effort} | Behavior: {outcome.behavior} (round {outcome.round_no}/{outcome.max_rounds}) | Elapsed: {outcome.elapsed_seconds:.1f}s",
@@ -274,9 +344,14 @@ def format_receipt(outcome: RunOutcome) -> str:
     lines.append(f"Raw Trace (inspect only on failure): {outcome.trace_path}")
 
     if outcome.needs_approval:
+        next_step = (
+            "resume this session."
+            if outcome.session_id and outcome.round_no < outcome.max_rounds
+            else "start a fresh `run` after authorization (session cannot be resumed)."
+        )
         lines.append(
             f"\n[ACTION_REQUIRED: SINGLE-WINDOW APPROVAL]\n{outcome.needs_approval}\n"
-            "-> Review validity first. If genuinely needed, ask the user in the host window, execute or authorize it, then resume this session."
+            f"-> Review validity first. If genuinely needed, ask the user in the host window, execute or authorize it, then {next_step}"
         )
     if outcome.changed_lines > DIFF_SANITIZE_LINE_THRESHOLD:
         lines.append(

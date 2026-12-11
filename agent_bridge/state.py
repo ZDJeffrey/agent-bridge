@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ class SessionRecord:
     adapter: str
     session_id: str
     behavior: str
+    access: str
     cwd: str
     model: str
     effort: str
@@ -57,18 +59,19 @@ def _state_file(base_dir: Path) -> Path:
 
 def _load_unlocked(base_dir: Path) -> dict[str, Any]:
     path = _state_file(base_dir)
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {
-                    "active": dict(data.get("active") or {}),
-                    "cooldowns": dict(data.get("cooldowns") or {}),
-                    "sessions": dict(data.get("sessions") or {}),
-                }
-        except (OSError, ValueError):
-            pass
-    return {"active": {}, "cooldowns": {}, "sessions": {}}
+    if not path.exists():
+        return {"active": {}, "cooldowns": {}, "sessions": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BridgeError(f"Failed to read bridge state file {path}: {exc}", 1) from exc
+    if not isinstance(data, dict):
+        raise BridgeError(f"Corrupt bridge state file {path}: expected JSON object", 1)
+    return {
+        "active": dict(data.get("active") or {}),
+        "cooldowns": dict(data.get("cooldowns") or {}),
+        "sessions": dict(data.get("sessions") or {}),
+    }
 
 
 def _save_unlocked(base_dir: Path, state: dict[str, Any]) -> None:
@@ -87,15 +90,14 @@ def _save_unlocked(base_dir: Path, state: dict[str, Any]) -> None:
         raise
 
 
-def _prune_dead_active(active: dict[str, Any], max_age: float) -> dict[str, Any]:
+def _prune_dead_active(active: dict[str, Any]) -> dict[str, Any]:
     now = time.time()
     kept: dict[str, Any] = {}
     for slot_id, info in active.items():
         if not isinstance(info, dict):
             continue
         pid = int(info.get("pid", 0))
-        started = float(info.get("started_at", 0.0))
-        if _pid_alive(pid) and (now - started) <= max_age:
+        if _pid_alive(pid) and now <= float(info.get("expires_at", 0.0)):
             kept[slot_id] = info
     return kept
 
@@ -105,18 +107,38 @@ def acquire_slot(
     behavior: str,
     cwd: Path,
     *,
+    access: str = "read",
+    timeout_seconds: float | None = None,
+    resume_session_id: str | None = None,
+    max_rounds: int | None = None,
     force_cooldown: bool = False,
-) -> str:
-    """Check cooldown and concurrency limits, then reserve an execution slot for the current process."""
+    check_cwd_conflict: bool = True,
+    pending_worktree: bool = False,
+) -> tuple[str, int]:
+    """Check round cap, cooldown, concurrency, and workspace/session exclusion, then reserve an execution slot."""
     base = envs.state_dir()
     limit = envs.max_concurrency()
     cooldown = envs.cooldown_seconds()
-    max_age = envs.default_timeout_seconds() + 300.0
+    effective_timeout = timeout_seconds if timeout_seconds is not None else envs.default_timeout_seconds()
     now = time.time()
+    cwd_str = str(cwd.resolve())
+    resume_key = f"{adapter}:{resume_session_id}" if resume_session_id else ""
 
     with _state_lock(base):
         state = _load_unlocked(base)
-        state["active"] = _prune_dead_active(state["active"], max_age)
+        state["active"] = _prune_dead_active(state["active"])
+
+        round_no = 1
+        if resume_session_id:
+            raw_session = state["sessions"].get(resume_key)
+            if isinstance(raw_session, dict):
+                round_no = int(raw_session.get("rounds", 1)) + 1
+            if max_rounds is not None and round_no > max_rounds:
+                raise BridgeError(
+                    f"Behavior {behavior!r} allows at most {max_rounds} round(s); session {resume_session_id} already completed {round_no - 1} round(s). "
+                    "Synthesize or take over directly in the host coordinator instead of looping.",
+                    1,
+                )
 
         recent = state["cooldowns"].get(adapter)
         if isinstance(recent, dict) and cooldown > 0 and not force_cooldown:
@@ -130,6 +152,25 @@ def acquire_slot(
                     2,
                 )
 
+        if check_cwd_conflict:
+            for v in state["active"].values():
+                if not v.get("pending_worktree") and v.get("cwd") == cwd_str:
+                    if access == "write" or v.get("access") == "write":
+                        raise BridgeError(
+                            f"Workspace {cwd_str} already has an active bridge slot ({v.get('adapter')}:{v.get('behavior')}, pid {v.get('pid')}). "
+                            "Use `--new-worktree <slug>` or wait for the active task to finish.",
+                            2,
+                        )
+
+        if resume_key:
+            for v in state["active"].values():
+                if v.get("resume_session") == resume_key:
+                    raise BridgeError(
+                        f"Session {resume_key} is already active in another bridge process (pid {v.get('pid')}). "
+                        "Wait for the active resume to finish before resuming again.",
+                        2,
+                    )
+
         if len(state["active"]) >= limit:
             running = ", ".join(
                 f"{v.get('adapter')}:{v.get('behavior')}@{v.get('cwd')}" for v in state["active"].values()
@@ -140,16 +181,31 @@ def acquire_slot(
                 2,
             )
 
-        slot_id = f"{os.getpid()}-{int(now * 1000)}"
+        slot_id = f"{os.getpid()}-{int(now * 1000)}-{uuid.uuid4().hex[:6]}"
         state["active"][slot_id] = {
             "pid": os.getpid(),
             "adapter": adapter,
             "behavior": behavior,
-            "cwd": str(cwd),
+            "access": access,
+            "cwd": cwd_str,
+            "pending_worktree": pending_worktree,
+            "resume_session": resume_key,
             "started_at": now,
+            "expires_at": now + effective_timeout + 300.0,
         }
         _save_unlocked(base, state)
-        return slot_id
+        return slot_id, round_no
+
+
+def update_slot_cwd(slot_id: str, cwd: Path) -> None:
+    base = envs.state_dir()
+    with _state_lock(base):
+        state = _load_unlocked(base)
+        entry = state["active"].get(slot_id)
+        if isinstance(entry, dict):
+            entry["cwd"] = str(cwd.resolve())
+            entry["pending_worktree"] = False
+            _save_unlocked(base, state)
 
 
 def release_slot_success(
@@ -162,18 +218,23 @@ def release_slot_success(
     model: str,
     effort: str,
     round_no: int,
+    access: str,
 ) -> None:
     base = envs.state_dir()
     with _state_lock(base):
         state = _load_unlocked(base)
-        state["active"].pop(slot_id, None)
-        state["cooldowns"].pop(adapter, None)
+        slot_info = state["active"].pop(slot_id, None)
+        slot_started = float(slot_info.get("started_at", 0.0)) if isinstance(slot_info, dict) else 0.0
+        recent_cooldown = state["cooldowns"].get(adapter)
+        if isinstance(recent_cooldown, dict) and float(recent_cooldown.get("at", 0.0)) < slot_started:
+            state["cooldowns"].pop(adapter, None)
         if session_id:
             key = f"{adapter}:{session_id}"
             state["sessions"][key] = {
                 "adapter": adapter,
                 "session_id": session_id,
                 "behavior": behavior,
+                "access": access,
                 "cwd": str(cwd),
                 "model": model,
                 "effort": effort,
@@ -204,6 +265,7 @@ def get_session(adapter: str, session_id: str) -> SessionRecord | None:
             adapter=str(raw.get("adapter", adapter)),
             session_id=str(raw.get("session_id", session_id)),
             behavior=str(raw["behavior"]),
+            access=str(raw.get("access", "")),
             cwd=str(raw["cwd"]),
             model=str(raw.get("model", "")),
             effort=str(raw.get("effort", "")),
@@ -214,9 +276,8 @@ def get_session(adapter: str, session_id: str) -> SessionRecord | None:
 
 def read_status_summary() -> dict[str, Any]:
     base = envs.state_dir()
-    max_age = envs.default_timeout_seconds() + 300.0
     with _state_lock(base):
         state = _load_unlocked(base)
-        state["active"] = _prune_dead_active(state["active"], max_age)
+        state["active"] = _prune_dead_active(state["active"])
         _save_unlocked(base, state)
         return state

@@ -26,7 +26,7 @@ metadata:
 | --- | --- | --- | --- | --- | --- |
 | `blind-plan` | `B2` | `read-only` | `gpt-6.2-astra` | `high` | 无锚定独立盲出架构方案（并发/形式化不变量加 `--escalate` 升 `xhigh`；最多 2 轮） |
 | `review` | `B2` | `read-only` | `gpt-6.2-astra` | `high` | 对抗性逻辑与并发漏洞挑刺，自动附 `git diff`（只报有具体触发序列的高/中危漏洞；最多 2 轮） |
-| `core-implement` | `B3` | `workspace-write` | `gpt-6.2-sol` | `high` | 复杂核心模块长链编码与自测（强制独立 worktree；仅首轮受阻且范围收敛后 `resume --escalate` 升 `xhigh`） |
+| `core-implement` | `B3` | `workspace-write` | `gpt-6.2-sol` | `high` | 复杂核心模块长链编码与自测（推荐 `--new-worktree` 隔离，或干净独占工作树；仅首轮受阻且范围收敛后 `resume --escalate` 升 `xhigh`） |
 | `routine-implement` | `B4` | `workspace-write` | `gpt-6.1-terra` | `medium` | 常规模块实现、局部修复与辅助单测（多状态联动加 `--escalate` 升 `high`） |
 | `batch-run` | `B6` | `read-only` | `gpt-6-luna` | `low` | 确定方案的批量命令运行与提取（默认 `--ephemeral`，锁死 `low` 不升档） |
 
@@ -56,7 +56,7 @@ PYTHONPATH="<SKILL_DIR>" python3 -m agent_bridge.cli resume \
   --session codex:<SESSION_ID> --task-file /tmp/followup.md
 
 # 5. 验收并合入主分支后安全移除临时 worktree
-PYTHONPATH="<SKILL_DIR>" python3 -m agent_bridge.cli worktree-remove --worktree /tmp/agent-bridge-wt/<wt-dir>
+PYTHONPATH="<SKILL_DIR>" python3 -m agent_bridge.cli worktree-remove --worktree ~/.cache/agent-bridge/worktrees/<wt-dir>
 ```
 
 **宿主沙箱注意事项**：macOS 禁止 `sandbox-exec` 嵌套；在 `Antigravity.app` 中需放行本桥接命令与原厂 `codex` 二进制免受外层终端沙箱包裹，由内层 `codex exec -s read-only | workspace-write` 执行内核沙箱隔离。
