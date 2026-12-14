@@ -16,8 +16,8 @@ metadata:
    - **跨模块正交任务**：由主控 Gemini 在顶层按 `1 正交任务 = 1 --new-worktree <slug> = 1 异步桥接进程` 并行扇出（全局活跃上限默认 3 路）；
    - **单模块紧耦合迭代**。负责核心实现的 `gpt-6.3-astra` 可在同一 worktree 内按需调度原生 subagent（如 `gpt-6.1-terra` / `gpt-6-luna`），禁止回调跨平台桥接。
 3. **零轮询异步等待**：在 Antigravity 中通过 `run_command`（`WaitMsBeforeAsync: 5000`，设 `NotificationTimeoutSeconds`）发起桥接命令后**直接推进独立工作或结束当前回合**，依靠宿主进程退出事件反应式唤醒，严禁轮询状态。
-4. **单向认知防火墙与 `B5` 消肿衔接**：
-   - 被调端的输出一律视为**面向机器的中间工程原料**，严禁原样转发给用户或直接写入飞书；统一由主控 Gemini 去防御性重构后交付。
+4. **按载体分流的单向防火墙与 `B5` 消肿衔接**：
+   - **散文与沟通主权归主控，结构化富工具产物开放委托**：面向用户的沟通、飞书 Docx 技术长文/博客/周报/导读定稿与科研实验图表判读由主控 Gemini（Carbon / Neon）独占；而**复杂飞书 Sheets 公式建模与图表、离线单文件 HTML5 状态机交互组件（含 UI 截图转前端）、飞书 Slides 元素级 XML 排版**及底层核心代码可经 `core-implement` 委托 `gpt-6.3-astra` 构建。委托富工具产物时必须在任务文件中**冻结传入已核实的原始 CSV/JSON 真值与核心结论**（防 Astra 编造数字或引用幻觉），交付后对 Sheets 跑 `+formula-verify` 验真。
    - 当写任务 `git diff` 超过 **120 行**（回执提示 `[ACTION_REQUIRED: B5 DIFF SANITIZE & VERIFY]`）时，主控派发一个 **Antigravity 原生 `self` subagent**（主会话为 Neon 用 `inherit`，为 Carbon 用 `pro` 或 `flash`）进入该 worktree 剔除无依据 `except`/静默 fallback/兼容 shim、运行 `ruff` 并复跑明暗双卷测试，向主控回传 ≤30 行净荷摘要后再合入主分支。
 
 ## 原子行为与思考强度（Effort）
@@ -26,7 +26,7 @@ metadata:
 | --- | --- | --- | --- | --- | --- |
 | `blind-plan` | `B2` | `read-only` | `gpt-6.3-astra` | `high` | 无锚定独立盲出架构方案（并发/形式化不变量加 `--escalate` 升 `xhigh`；最多 2 轮） |
 | `review` | `B2` | `read-only` | `gpt-6.3-astra` | `high` | 对抗性逻辑与并发漏洞挑刺，自动附 `git diff`（只报有具体触发序列的高/中危漏洞；最多 2 轮） |
-| `core-implement` | `B3` | `workspace-write` | `gpt-6.3-astra` | `high` | 复杂核心模块长链编码与自测（推荐 `--new-worktree` 隔离，或干净独占工作树；仅首轮受阻且范围收敛后 `resume --escalate` 升 `xhigh`） |
+| `core-implement` | `B3` | `workspace-write` | `gpt-6.3-astra` | `high` | 核心模块长链编码与自测，或冻结真值输入下的复杂 Sheets 公式建模 / 单文件 HTML5 状态机组件 / Slides 元素级排版（代码推荐 `--new-worktree` 隔离；仅首轮受阻且收敛后 `resume --escalate` 升 `xhigh`） |
 | `routine-implement` | `B4` | `workspace-write` | `gpt-6.1-terra` | `medium` | 常规模块实现、局部修复与辅助单测（多状态联动加 `--escalate` 升 `high`） |
 | `batch-run` | `B6` | `read-only` | `gpt-6-luna` | `low` | 确定方案的批量命令运行与提取（默认 `--ephemeral`，锁死 `low` 不升档） |
 
