@@ -4,7 +4,7 @@
 
 ## 核心机制
 
-1. **显式触发与两层混合并行**：默认保持各宿主同平台原生 subagent；跨模块正交任务由顶层按 `--new-worktree <slug>` 扇出独立 `git worktree` 并行执行，单模块紧耦合编码与跑测由被调主刀模型（如 `gpt-6.2-sol`）在 worktree 内调度其原生内部 subagent（`terra` / `luna`）。
+1. **显式触发与两层并行**。宿主默认使用本平台的原生 subagent。用户明确要求跨平台协作时，主控可通过 `--new-worktree <slug>` 为相互独立的模块创建单独的工作树。Codex 默认由 `gpt-6.3-astra` 负责独立方案、审查和核心实现，编码时可在同一工作树内调度 Terra 和 Luna 协助实现与测试。
 2. **三层无挂起控权与单窗口提权**：只读任务强制内核级 `-s read-only`，编码任务在隔离 worktree 内使用 `-s workspace-write` 且全程 `approval_policy="never"` 不挂起；遇到确需越界的操作（装包、外网、外部目录），被调端按契约输出 `[NEEDS_APPROVAL]` 并保留 `session_id` 退出，由主控 Agent 在用户唯一主窗口请示获批后 `resume` 续跑。
 3. **防风控护栏与载荷分流**：剥离宿主会话环境变量并注入 `AGENT_BRIDGE_ACTIVE=1` 阻止跨平台死循环回环；基于跨进程文件锁限制全局活跃并发（默认 ≤3）与失败后 300 秒冷却期；将 `--json` 完整过程事件流落盘至临时日志目录，仅向主控端 `stdout` 返回结构化精简回执，并在写任务改动 >120 行时自动触发原生 `B5` 代码消肿守门提示。
 
@@ -32,5 +32,5 @@ pytest
 
 ## 扩展新 Agent 平台（如 Claude Code / ACP）
 
-1. 在 `agent_bridge/adapters/` 下新建模块（例如 `claude.py`），实现 `AgentAdapter` 协议的 `default_model()`、`check_health()` 与 `invoke()`（映射 `B2`–`B6` 默认模型、`--permission-mode` 沙箱与 `--resume` 会话 ID 解析）。
+1. 在 `agent_bridge/adapters/` 下新建模块（例如 `claude.py`），实现 `AgentAdapter` 协议的 `default_model()`、`check_health()` 与 `invoke()`（映射 `B2`–`B6` 默认模型、`--permission-mode` 沙箱与 `--resume` 会话 ID 解析）。在适配器的 `retired_models` 中列出恢复会话时应改用当前默认模型的旧型号。没有退役型号时设为 `frozenset()`。
 2. 在 `agent_bridge/adapters/__init__.py` 的 `ADAPTER_REGISTRY` 字典新增一行 `"claude": ("agent_bridge.adapters.claude", "ClaudeAdapter")` 即可通过 `--to claude` 调用。

@@ -38,6 +38,7 @@ class AdapterResponse:
 
 class AgentAdapter(Protocol):
     name: str
+    retired_models: frozenset[str]
 
     def default_model(self, behavior: str) -> str: ...
 

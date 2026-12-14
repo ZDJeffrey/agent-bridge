@@ -54,9 +54,9 @@ def _iter_codex_candidates() -> Iterator[Path]:
 
 
 DEFAULT_BEHAVIOR_MODELS: dict[str, str] = {
-    "blind-plan": "gpt-6.2-astra",
-    "review": "gpt-6.2-astra",
-    "core-implement": "gpt-6.2-sol",
+    "blind-plan": "gpt-6.3-astra",
+    "review": "gpt-6.3-astra",
+    "core-implement": "gpt-6.3-astra",
     "routine-implement": "gpt-6.1-terra",
     "batch-run": "gpt-6-luna",
 }
@@ -151,6 +151,7 @@ class CodexAdapter:
     """POSIX (macOS and Linux) native adapter for OpenAI Codex CLI (`codex exec` / `codex exec resume`)."""
 
     name = "codex"
+    retired_models = frozenset({"gpt-6.2-astra", "gpt-6.2-sol"})
 
     def resolve_binary(self) -> str:
         override = envs.codex_bin_override()

@@ -132,7 +132,8 @@ def execute_task(
                 )
             behavior_name = record.behavior
             target_cwd = Path(record.cwd).resolve()
-            model = model or record.model
+            if not model and record.model not in adapter.retired_models:
+                model = record.model
             if not explicit_effort and not escalate and record.effort:
                 explicit_effort = record.effort
             if record.access:

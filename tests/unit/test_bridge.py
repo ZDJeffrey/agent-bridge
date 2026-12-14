@@ -105,6 +105,66 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     return repo, fake_bin
 
 
+@pytest.mark.parametrize(
+    ("behavior", "model", "sandbox", "effort"),
+    [
+        ("blind-plan", "gpt-6.3-astra", "read-only", "high"),
+        ("review", "gpt-6.3-astra", "read-only", "high"),
+        ("core-implement", "gpt-6.3-astra", "workspace-write", "high"),
+        ("routine-implement", "gpt-6.1-terra", "workspace-write", "medium"),
+        ("batch-run", "gpt-6-luna", "read-only", "low"),
+    ],
+)
+def test_codex_behavior_routing(
+    isolated_env: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    behavior: str,
+    model: str,
+    sandbox: str,
+    effort: str,
+) -> None:
+    repo, _ = isolated_env
+    args = ["run", "--to", "codex", "--behavior", behavior, "--cwd", str(repo), "--task", "route"]
+    assert cli.main(args) == 0
+    receipt = capsys.readouterr().out
+    assert f"Model: {model} | Effort: {effort} | Behavior: {behavior}" in receipt
+    assert f"ARGS=exec -s {sandbox} " in receipt
+    assert f'-c sandbox_mode="{sandbox}"' in receipt
+    assert f'-m {model} -c model_reasoning_effort="{effort}"' in receipt
+
+
+@pytest.mark.parametrize(
+    ("behavior", "saved", "override", "expected"),
+    [
+        ("review", "gpt-6.2-astra", "", "gpt-6.3-astra"),
+        ("core-implement", "gpt-6.2-sol", "", "gpt-6.3-astra"),
+        ("blind-plan", "custom-model", "", "custom-model"),
+        ("review", "gpt-6.2-astra", "custom-model", "custom-model"),
+    ],
+)
+def test_codex_resume_model(
+    isolated_env: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    behavior: str,
+    saved: str,
+    override: str,
+    expected: str,
+) -> None:
+    repo, _ = isolated_env
+    first = protocol.execute_task(to_platform="codex", behavior_name=behavior, cwd=repo, task_text="start", model=saved)
+    assert f"-m {saved} " in first.answer
+    args = ["resume", "--session", f"codex:{first.session_id}", "--task", "continue"]
+    if override:
+        args.extend(["--model", override])
+    assert cli.main(args) == 0
+    receipt = capsys.readouterr().out
+    assert "ARGS=exec resume " in receipt
+    assert f"-m {expected} " in receipt
+    assert f"Model: {expected} |" in receipt
+    record = state.get_session("codex", first.session_id)
+    assert record and record.model == expected
+
+
 def test_effort_resolution_escalation_and_max_gate() -> None:
     b3 = get_behavior("core-implement")
     assert resolve_effort(b3) == "high"
@@ -153,7 +213,7 @@ def test_cooldown_and_concurrency_guards(isolated_env: tuple[Path, Path], monkey
         task_text="retry with force",
         force_cooldown=True,
     )
-    assert outcome.model == "gpt-6.2-astra"
+    assert outcome.model == "gpt-6.3-astra"
 
     # Concurrency limit check + dead PID pruning
     monkeypatch.setenv("AGENT_BRIDGE_MAX_CONCURRENCY", "1")
@@ -204,7 +264,7 @@ def test_dirty_workspace_guard_worktree_isolation_and_b5_hint(
     )
     assert outcome.cwd != repo
     assert outcome.created_branch.startswith("bridge/arena-")
-    assert outcome.model == "gpt-6.2-sol"
+    assert outcome.model == "gpt-6.3-astra"
     assert outcome.changed_lines >= 135
     scratch_dir = envs.workspace_scratch_dir(outcome.cwd)
     assert scratch_dir.is_dir()
@@ -405,7 +465,7 @@ def test_resume_locks_behavior_and_access_and_state_guards(
         behavior="review",
         access="read",
         cwd=repo,
-        model="gpt-6.2-astra",
+        model="gpt-6.3-astra",
         effort="high",
         round_no=1,
     )
